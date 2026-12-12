@@ -1,0 +1,160 @@
+
+networks:
+  jml-net:
+    driver: bridge
+
+volumes:
+  pg-data:
+  keycloak-data:
+  mariadb-data:
+  orangehrm-data:
+
+services:
+
+  # ---------------------------------------------------------------------
+  # Source of Truth: HR events -> joiner / mover / leaver triggers
+  # ---------------------------------------------------------------------
+  mariadb-hrm:
+    image: mariadb:10.11
+    container_name: mariadb-hrm
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: orangehrm
+      MYSQL_USER: orangehrm
+      MYSQL_PASSWORD: orangehrm
+    volumes:
+      - mariadb-data:/var/lib/mysql
+    networks: [jml-net]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-prootpass"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  orangehrm:
+    image: orangehrm/orangehrm:5.6
+    container_name: orangehrm
+    restart: unless-stopped
+    depends_on:
+      mariadb-hrm:
+        condition: service_healthy
+    environment:
+      ORANGEHRM_DB_HOST: mariadb-hrm
+      ORANGEHRM_DB_PORT: 3306
+      ORANGEHRM_DB_NAME: orangehrm
+      ORANGEHRM_DB_USER: orangehrm
+      ORANGEHRM_DB_PASS: orangehrm
+      ORANGEHRM_DB_ROOT_PASS: rootpass
+    ports:
+      - "8081:80"
+    volumes:
+      - orangehrm-data:/var/lib/orangehrm
+    networks: [jml-net]
+
+  # ---------------------------------------------------------------------
+  # Identity Repository + Audit trail (also backs Keycloak's own DB)
+  # ---------------------------------------------------------------------
+  postgres:
+    image: postgres:16
+    container_name: postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: identity_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./init-db:/docker-entrypoint-initdb.d
+    networks: [jml-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  pgadmin:
+    image: dpage/pgadmin4:8
+    container_name: pgadmin
+    restart: unless-stopped
+    depends_on: [postgres]
+    environment:
+      PGADMIN_DEFAULT_EMAIL: yusufisiaqcyber@cybernuggetz.name.ng
+      PGADMIN_DEFAULT_PASSWORD: admin
+    ports:
+      - "5050:80"
+    networks: [jml-net]
+
+  # ---------------------------------------------------------------------
+  # Identity Provider (SSO/OIDC/SAML) + second provisioning target
+  # ---------------------------------------------------------------------
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.1
+    container_name: keycloak
+    restart: unless-stopped
+    command: start-dev --import-realm
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak_db
+      KC_DB_USERNAME: postgres
+      KC_DB_PASSWORD: postgres
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    ports:
+      - "8080:8080"
+    volumes:
+      - keycloak-data:/opt/keycloak/data
+      - ./keycloak-import:/opt/keycloak/data/import
+    networks: [jml-net]
+
+  # ---------------------------------------------------------------------
+  # Provisioning logic, entitlement rules, approval workflows
+  # + SCIM 2.0 gateway (same codebase, separate router)
+  # ---------------------------------------------------------------------
+  iga-engine:
+    build: ./iga-engine
+    container_name: iga-engine
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/identity_db
+      KEYCLOAK_BASE_URL: http://keycloak:8080
+      KEYCLOAK_ADMIN_USER: jml-admin
+      KEYCLOAK_ADMIN_PASSWORD: adminpass@1
+      KEYCLOAK_REALM: jml-lab
+      SMTP_HOST: mailhog
+      SMTP_PORT: 1025
+      DUMMY_APP_URL: http://dummy-downstream:8001
+    ports:
+      - "8000:8000"
+    networks: [jml-net]
+
+  # ---------------------------------------------------------------------
+  # Dummy downstream SaaS target (e.g. "Slack"/"Salesforce" stand-in)
+  # ---------------------------------------------------------------------
+  dummy-downstream:
+    build: ./dummy-downstream
+    container_name: dummy-downstream
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    networks: [jml-net]
+
+  # ---------------------------------------------------------------------
+  # Captures notification emails (welcome, deactivation, reset)
+  # ---------------------------------------------------------------------
+  mailhog:
+    image: mailhog/mailhog:v1.0.1
+    container_name: mailhog
+    restart: unless-stopped
+    ports:
+      - "1025:1025"   # SMTP
+      - "8025:8025"   # Web UI
+    networks: [jml-net]
